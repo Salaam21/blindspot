@@ -35,6 +35,12 @@ android {
     namespace 'com.programminghut.realtime_object'
 }
 
+// Run app on connected device/emulator: ./gradlew installRun
+tasks.register('installRun', Exec) {
+    dependsOn 'installDebug'
+    commandLine 'adb', 'shell', 'am', 'start', '-n', 'com.programminghut.realtime_object/.MainActivity'
+}
+
 dependencies {
 
     implementation 'androidx.core:core-ktx:1.7.0'

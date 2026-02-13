@@ -13,9 +13,13 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.util.Log
+import android.view.GestureDetector
+import android.view.MotionEvent
 import android.view.Surface
 import android.graphics.SurfaceTexture
 import android.view.TextureView
+import android.view.View
+import android.widget.TextView
 import android.widget.ImageView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -53,6 +57,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var isDocumentMode = false // To handle document reading mode
     private var isReadingDocument = false
     private val activeObjects = mutableSetOf<String>() // Track currently active objects
+    private var lastAnnouncedLabel: String? = null // So we update when dominant object changes
+    private lateinit var infoText: TextView
+    private var documentDominantSince: Long? = null // For auto-read when document in view
+    private var autoReadTriggeredForCurrentDocument = false
+    private val documentAutoReadDelay = 2500L // ms document must be dominant before auto-read
+    private var lastDocumentAnnouncement = 0L
+    private val documentPromptInterval = 4000L // Remind "double-tap to read" every 4s
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,6 +85,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         // Find views
         textureView = findViewById(R.id.textureView)
         imageView = findViewById(R.id.imageView)
+        infoText = findViewById(R.id.infoText)
 
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
@@ -93,6 +105,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+
+        // Button: always start reading whatever is in view (no need to "detect" document first)
+        findViewById<View>(R.id.btn_scan_document).setOnClickListener {
+            startDocumentReading()
+        }
+
+        // Double-tap anywhere on camera view: always read whatever text is in view (works for any document, no detection needed)
+        val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                startDocumentReading()
+                return true
+            }
+        })
+        imageView.setOnTouchListener { _, event ->
+            gestureDetector.onTouchEvent(event)
+            true
+        }
     }
 
     // Process each frame and detect objects
@@ -112,45 +141,81 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val width = mutableBitmap.width
 
         val currentTime = SystemClock.elapsedRealtime()
-        val detectedObjects = mutableListOf<String>()
+        val currentFrameDetections = mutableListOf<Pair<String, Pair<FloatArray, Float>>>() // label, (location, area)
         isDocumentMode = false // Reset document mode
 
         scores.forEachIndexed { index, score ->
-            if (score > 0.7) { // Adjust threshold for detecting all objects
+            if (score > 0.7) {
                 val label = labels[classes[index].toInt()]
-                val detectionTime = lastDetected[label] ?: 0L
-                if (currentTime - detectionTime >= detectionInterval) {
-                    val location = locations.sliceArray(index * 4 until (index + 1) * 4)
-                    val distance = estimateDistance(location, width, height)
-                    drawBoundingBox(canvas, location, width, height, label, distance)
-
-                    if (label.lowercase() == "document") {
-                        isDocumentMode = true
-                        detectedObjects.add("Document $distance meters. Click the button to read.")
-                    } else {
-                        detectedObjects.add("$label $distance meters")
-                    }
-
-                    // Add detected object to the active set
-                    activeObjects.add(label)
-                    lastDetected[label] = currentTime
-                }
+                val location = locations.sliceArray(index * 4 until (index + 1) * 4)
+                val boxWidth = (location[3] - location[1]) * width
+                val boxHeight = (location[2] - location[0]) * height
+                val area: Float = boxWidth * boxHeight
+                currentFrameDetections.add(label to (location to area))
+                drawBoundingBox(canvas, location, width, height, label, estimateDistance(location, width, height))
+                if (isDocumentLike(label)) isDocumentMode = true
+                activeObjects.add(label)
             }
         }
 
-        // Remove objects that are no longer detected
-        val currentDetectedLabels = detectedObjects.map { it.split(" ")[0] }.toSet()
-        val removedObjects = activeObjects - currentDetectedLabels
+        // Clear throttle for objects that left the frame so name updates when you point at something new
+        val currentLabels = currentFrameDetections.map { it.first }.toSet()
+        lastDetected.keys.toList().forEach { label ->
+            if (label !in currentLabels) lastDetected.remove(label)
+        }
+        val removedObjects = activeObjects - currentLabels
         removedObjects.forEach { activeObjects.remove(it) }
 
         imageView.setImageBitmap(mutableBitmap)
 
-        // Announce the detected objects
-        if (detectedObjects.isNotEmpty()) {
-            val announcement = detectedObjects.joinToString(", ")
-            ttsQueue.offer(announcement)
-            processTTSQueue()
+        // Announce only the dominant (largest) object so the spoken name updates when you move to another object
+        if (currentFrameDetections.isNotEmpty()) {
+            val dominant = currentFrameDetections.maxByOrNull { it.second.second }!!
+            val label = dominant.first
+            val location = dominant.second.first
+            val distance = estimateDistance(location, width, height)
+            val isDocument = isDocumentLike(label)
+
+            if (isDocument) {
+                documentDominantSince = documentDominantSince ?: currentTime
+                val elapsed = currentTime - (documentDominantSince ?: 0L)
+                if (!autoReadTriggeredForCurrentDocument && elapsed >= documentAutoReadDelay) {
+                    autoReadTriggeredForCurrentDocument = true
+                    runOnUiThread { startDocumentReading() }
+                }
+            } else {
+                documentDominantSince = null
+                autoReadTriggeredForCurrentDocument = false
+            }
+
+            val announcement = if (isDocument)
+                "$label in view. Double-tap screen to read."
+            else
+                "$label $distance meters"
+            runOnUiThread { infoText.text = announcement }
+            val detectionTime = lastDetected[label] ?: 0L
+            val labelChanged = label != lastAnnouncedLabel
+            val shouldRemindDocument = isDocument && currentTime - lastDocumentAnnouncement >= documentPromptInterval
+            if (labelChanged || currentTime - detectionTime >= detectionInterval || shouldRemindDocument) {
+                lastAnnouncedLabel = label
+                lastDetected[label] = currentTime
+                if (shouldRemindDocument) lastDocumentAnnouncement = currentTime
+                ttsQueue.clear()
+                ttsQueue.offer(announcement)
+                processTTSQueue()
+            }
+        } else {
+            documentDominantSince = null
+            autoReadTriggeredForCurrentDocument = false
+            runOnUiThread { infoText.text = "Detecting objects..." }
+            lastAnnouncedLabel = null
         }
+    }
+
+    // Book or document in view: offer read-aloud (model has "book"; some models use "document")
+    private fun isDocumentLike(label: String): Boolean {
+        val lower = label.lowercase()
+        return lower == "document" || lower == "book"
     }
 
     // Calculate approximate distance based on bounding box area
@@ -185,16 +250,25 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     // Start reading the detected document
     private fun startDocumentReading() {
+        if (isReadingDocument) return
         isReadingDocument = true
+        tts.speak("Reading document.", TextToSpeech.QUEUE_FLUSH, null, null)
         val image = InputImage.fromBitmap(textureView.bitmap!!, 0)
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         recognizer.process(image)
             .addOnSuccessListener { visionText ->
-                tts.speak(visionText.text, TextToSpeech.QUEUE_FLUSH, null, null)
+                val text = visionText.text.trim()
+                if (text.isNotEmpty()) {
+                    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, null)
+                } else {
+                    tts.speak("No text found. Try moving closer or improving the light.", TextToSpeech.QUEUE_FLUSH, null, null)
+                }
             }
             .addOnFailureListener { e ->
                 Log.e("OCR", "Text recognition failed", e)
-            }.addOnCompleteListener {
+                tts.speak("Could not read document. Try again.", TextToSpeech.QUEUE_FLUSH, null, null)
+            }
+            .addOnCompleteListener {
                 isReadingDocument = false
             }
     }
